@@ -14,3 +14,7 @@ Thumbs.db
 .vscode/
 .Rhistory
 .RData
+
+# Proprietary EarthDaily wheel and local working data
+*.whl
+wheels/

@@ -46,6 +46,13 @@ pip install -r requirements.txt
 python cropwater_rs.py
 ```
 
+## Optional EarthDaily Agriculture pipeline
+
+A second, optional NDVI pipeline uses the `earthdaily-agriculture` package (EarthDaily Agriculture
+MRTS, Sentinel-2). It is selected with **NDVI source** in card 3. Results are kept per source, and
+**Compare CDSE vs EarthDaily…** reports agreement statistics. Installation and credentials are
+described in `docs/INSTALLATION.md`, and method differences in `docs/METHODOLOGY.md`.
+
 ## CDSE credentials
 
 CropWater-RS uses user-owned Copernicus Data Space Ecosystem OAuth credentials. Never commit or publish a Client Secret.
@@ -108,6 +115,10 @@ If you use CropWater-RS in research or scientific applications, please cite:
 ## License
 
 GNU General Public License v3.0 only (`GPL-3.0-only`). See `LICENSE`.
+
+The optional `earthdaily-agriculture` package is not part of CropWater-RS and is not distributed with it.
+The EarthDaily name and logo (`assets/earthdaily_logo_*.png`) are trademarks of EarthDaily. They are
+used only to identify that data source and are not licensed under the GPL.
 
 ## Author
 

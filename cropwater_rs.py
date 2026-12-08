@@ -41,6 +41,9 @@ from sentinelhub import (
     SentinelHubStatisticalDownloadClient,
 )
 
+import earthdaily_source as eds
+import ndvi_compare
+
 
 APP_VERSION = "1.0.1"
 APP_TITLE = f"CropWater-RS v{APP_VERSION} — Remote Sensing · Phenology · Irrigation"
@@ -243,6 +246,29 @@ function evaluatePixel(sample) {
 }
 """
 
+# Two independent NDVI retrieval pipelines. Each keeps its own per-parcel
+# results so they can be compared; downstream processing (temporal, Kc,
+# water, QUANT) always runs on the *active* source.
+NDVI_SOURCES = {
+    "cdse": {
+        "label": "Copernicus Data Space (Sentinel Hub)",
+        "short": "CDSE",
+        "description": "Sentinel-2 L2A / Copernicus Data Space Ecosystem (Statistical API)",
+        "statistic": "P50 (pixel median)",
+        "mask": "SCL classes excluded: 0, 1, 3, 8, 9, 10, 11",
+        "validity": "valid pixels",
+    },
+    "earthdaily": {
+        "label": "EarthDaily Agriculture (MRTS)",
+        "short": "EarthDaily",
+        "description": eds.SOURCE_NAME,
+        "statistic": "parcel median (MRTS aggregation=median)",
+        "mask": "EarthDaily Auto cloud mask",
+        "validity": "clear coverage",
+    },
+}
+NDVI_SOURCE_BY_LABEL = {v["label"]: k for k, v in NDVI_SOURCES.items()}
+
 
 def calculate_linear_kc(ndvi, a, b, constrain_nonnegative=True):
     """Direct literature relationship Kc = a*NDVI + b."""
@@ -276,9 +302,15 @@ class CropWaterRSApp(tk.Tk):
 
         self.gdf = None
         self.source_gdf = None
-        self.ndvi_results = {}
+        # Per-source NDVI results; self.ndvi_results points at the active one.
+        self.ndvi_results_by_source = {key: {} for key in NDVI_SOURCES}
+        self.active_source = "cdse"
+        self.ndvi_results = self.ndvi_results_by_source[self.active_source]
         self.temporal_results = {}
         self.config_cdse = None
+        self.earthdaily_client = None
+        # EarthDaily server-side smoothed daily NDVI per parcel (MRTS full mode).
+        self.provider_smoothed = {}
         self.current_file = None
 
         # Phase 2 state
@@ -305,11 +337,15 @@ class CropWaterRSApp(tk.Tk):
         self.about_logo_image = None
         self.app_icon_image = None
         self._load_brand_assets()
+        self._load_earthdaily_logo()
 
         self.log_dir = Path.home() / ".cropwater_rs"
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.log_dir / "cropwater_rs.log"
         self._setup_logging()
+        # Non-secret user preferences remembered between sessions.
+        self.settings_path = self.log_dir / "settings.json"
+        self.settings = self._load_settings()
         self._load_kc_library()
 
         self._build_style()
@@ -350,6 +386,39 @@ class CropWaterRSApp(tk.Tk):
                 logging.warning("Could not load CropWater-RS brand assets: %s", exc)
             except Exception:
                 pass
+
+    def _load_earthdaily_logo(self):
+        """EarthDaily logo for the optional data-source section (never mandatory)."""
+        self.earthdaily_logo_small = None
+        self.earthdaily_logo_large = None
+        try:
+            small = self.assets_dir / "earthdaily_logo_26.png"
+            large = self.assets_dir / "earthdaily_logo_40.png"
+            if small.exists():
+                self.earthdaily_logo_small = tk.PhotoImage(file=str(small))
+            if large.exists():
+                self.earthdaily_logo_large = tk.PhotoImage(file=str(large))
+        except Exception as exc:
+            logging.warning("Could not load EarthDaily logo: %s", exc)
+
+    def _load_settings(self):
+        try:
+            if self.settings_path.exists():
+                data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            logging.warning("Could not read settings: %s", exc)
+        return {}
+
+    def _save_settings(self, **values):
+        """Persist non-secret preferences (paths, field choices). Never credentials."""
+        self.settings.update({k: v for k, v in values.items() if v is not None})
+        try:
+            self.settings_path.write_text(
+                json.dumps(self.settings, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:
+            logging.warning("Could not save settings: %s", exc)
 
     def _setup_logging(self):
         logging.basicConfig(
@@ -464,6 +533,7 @@ class CropWaterRSApp(tk.Tk):
 
         file_menu = tk.Menu(menubar, tearoff=False)
         file_menu.add_command(label="Import parcels…", command=self.import_parcels)
+        file_menu.add_command(label="Reopen last parcel file", command=self.reopen_last_parcels)
         file_menu.add_separator()
         file_menu.add_command(label="Export all NDVI results…", command=self.export_all_results)
         file_menu.add_command(label="Export Kc / CWR / IWR…", command=self.export_water_results)
@@ -474,6 +544,7 @@ class CropWaterRSApp(tk.Tk):
 
         tools_menu = tk.Menu(menubar, tearoff=False)
         tools_menu.add_command(label="Kc–NDVI Library…", command=self.open_kc_library_manager)
+        tools_menu.add_command(label="Compare NDVI sources…", command=self.open_source_comparison)
         tools_menu.add_command(label="Open log folder", command=self.open_log_folder)
         menubar.add_cascade(label="Tools", menu=tools_menu)
 
@@ -1250,7 +1321,11 @@ class CropWaterRSApp(tk.Tk):
             "Crop labelling",
         ).pack(anchor="w")
 
-        self.crop_label_mode_var = tk.StringVar(value="manual")
+        self.crop_label_mode_var = tk.StringVar(
+            value=self.settings.get("crop_label_mode", "manual")
+            if self.settings.get("crop_label_mode") in ("manual", "attributes")
+            else "manual"
+        )
 
         radio_row = ttk.Frame(
             mode_box,
@@ -1418,14 +1493,19 @@ class CropWaterRSApp(tk.Tk):
 
 
         # =============================================================
-        # 2. CDSE
+        # 2. DATA SOURCES (CDSE and EarthDaily Agriculture)
         # =============================================================
         frm_cdse = self._make_card(
             self.left_panel,
             "2",
-            "Copernicus Data Space",
-            "OAuth credentials are used only to request Sentinel-2 statistics.",
+            "Data sources",
+            "Credentials are used only to request Sentinel-2 parcel NDVI. "
+            "Configure one or both pipelines.",
         )
+
+        ttk.Label(
+            frm_cdse, text="Copernicus Data Space", style="Muted.TLabel"
+        ).pack(anchor="w", pady=(0, 4))
 
         self._field_label(frm_cdse, "Client ID").pack(anchor="w")
         self.client_id_var = tk.StringVar(value=os.getenv("CDSE_CLIENT_ID", ""))
@@ -1449,6 +1529,61 @@ class CropWaterRSApp(tk.Tk):
             style="Primary.TButton",
         ).pack(fill="x")
 
+        ttk.Separator(frm_cdse, orient="horizontal").pack(fill="x", pady=(10, 8))
+        ed_head = ttk.Frame(frm_cdse, style="Surface.TFrame")
+        ed_head.pack(fill="x", pady=(0, 4))
+        if self.earthdaily_logo_large is not None:
+            ttk.Label(
+                ed_head, image=self.earthdaily_logo_large, style="Muted.TLabel"
+            ).pack(side="left", padx=(0, 8))
+            ed_title = "Agriculture (optional)"
+        else:
+            ed_title = "EarthDaily Agriculture (optional)"
+        ttk.Label(ed_head, text=ed_title, style="Muted.TLabel").pack(
+            side="left", anchor="s"
+        )
+
+        ed_row = ttk.Frame(frm_cdse, style="Surface.TFrame")
+        ed_row.pack(fill="x")
+        self._field_label(ed_row, "Environment").grid(row=0, column=0, sticky="w")
+        self._field_label(ed_row, "Credentials file (.env, optional)").grid(
+            row=0, column=1, sticky="w", padx=(8, 0)
+        )
+        _ed_env = self.settings.get("earthdaily_env") or os.getenv("ENVIRONMENT", "prod")
+        self.ed_env_var = tk.StringVar(
+            value=_ed_env if _ed_env in eds.ENVIRONMENTS else "prod"
+        )
+        ttk.Combobox(
+            ed_row,
+            textvariable=self.ed_env_var,
+            values=list(eds.ENVIRONMENTS),
+            state="readonly",
+            width=9,
+        ).grid(row=1, column=0, sticky="ew", pady=(2, 7))
+        self.ed_env_file_var = tk.StringVar(
+            value=self.settings.get("earthdaily_env_file", "")
+        )
+        ed_file_row = ttk.Frame(ed_row, style="Surface.TFrame")
+        ed_file_row.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(2, 7))
+        ttk.Entry(ed_file_row, textvariable=self.ed_env_file_var).pack(
+            side="left", fill="x", expand=True
+        )
+        ttk.Button(
+            ed_file_row,
+            text="…",
+            width=3,
+            command=self._browse_earthdaily_env,
+            style="Secondary.TButton",
+        ).pack(side="left", padx=(4, 0))
+        ed_row.columnconfigure(1, weight=1)
+
+        ttk.Button(
+            frm_cdse,
+            text="Connect to EarthDaily Agriculture",
+            command=self.configure_earthdaily,
+            style="Primary.TButton",
+        ).pack(fill="x")
+
         # =============================================================
         # 3. SENTINEL-2 NDVI
         # =============================================================
@@ -1456,8 +1591,19 @@ class CropWaterRSApp(tk.Tk):
             self.left_panel,
             "3",
             "Sentinel-2 NDVI",
-            "Parcel-level P50 NDVI with SCL quality masking.",
+            "Parcel-level median NDVI from the selected pipeline.",
         )
+
+        self._field_label(frm_s2, "NDVI source").pack(anchor="w")
+        self.source_label_var = tk.StringVar(value=NDVI_SOURCES["cdse"]["label"])
+        self.source_combo = ttk.Combobox(
+            frm_s2,
+            textvariable=self.source_label_var,
+            values=[v["label"] for v in NDVI_SOURCES.values()],
+            state="readonly",
+        )
+        self.source_combo.pack(fill="x", pady=(2, 7))
+        self.source_combo.bind("<<ComboboxSelected>>", self._on_source_changed)
 
         dates = ttk.Frame(frm_s2, style="Surface.TFrame")
         dates.pack(fill="x")
@@ -1490,18 +1636,22 @@ class CropWaterRSApp(tk.Tk):
         opts = ttk.Frame(frm_s2, style="Surface.TFrame")
         opts.pack(fill="x")
 
-        self._field_label(opts, "Aggregation").grid(row=0, column=0, sticky="w")
-        self._field_label(opts, "Min. valid pixels (%)").grid(
+        # The aggregation interval only applies to the CDSE Statistical API;
+        # EarthDaily MRTS returns one record per acquisition.
+        self.interval_label = self._field_label(opts, "Aggregation (CDSE)")
+        self.interval_label.grid(row=0, column=0, sticky="w")
+        self._field_label(opts, "Min. valid / clear (%)").grid(
             row=0, column=1, sticky="w", padx=(8, 0)
         )
 
         self.interval_var = tk.StringVar(value="P1D")
-        ttk.Combobox(
+        self.interval_combo = ttk.Combobox(
             opts,
             textvariable=self.interval_var,
             values=["P1D", "P5D", "P10D"],
             state="readonly",
-        ).grid(row=1, column=0, sticky="ew", pady=(2, 7))
+        )
+        self.interval_combo.grid(row=1, column=0, sticky="ew", pady=(2, 7))
 
         self.valid_pct_var = tk.DoubleVar(value=70.0)
         self.valid_pct_spin = ttk.Spinbox(
@@ -1565,6 +1715,13 @@ class CropWaterRSApp(tk.Tk):
             style="Secondary.TButton",
         ).pack(side="left", fill="x", expand=True, padx=(7, 0))
 
+        ttk.Button(
+            frm_s2,
+            text="Compare CDSE vs EarthDaily…",
+            command=self.open_source_comparison,
+            style="Secondary.TButton",
+        ).pack(fill="x", pady=(7, 0))
+
         # =============================================================
         # 4. TEMPORAL PROCESSING
         # =============================================================
@@ -1586,6 +1743,7 @@ class CropWaterRSApp(tk.Tk):
                 "Whittaker",
                 "Savitzky-Golay",
                 "Kalman",
+                eds.SMOOTHED_METHOD,
             ],
             state="readonly",
         )
@@ -3896,14 +4054,17 @@ class CropWaterRSApp(tk.Tk):
         if not 0 <= valid_min <= 100:
             return
 
-        # Recalculate all parcel results already stored in memory.
-        for parcel_id, df in self.ndvi_results.items():
-            if df is not None and not df.empty and "valid_fraction_pct" in df.columns:
-                df["accepted"] = df["valid_fraction_pct"] >= valid_min
-                self.temporal_results.clear()
-                self.temporal_quality.clear()
-                self.kc_results.clear()
-                self.water_results.clear()
+        # Recalculate all parcel results already stored in memory, for every
+        # source so that comparisons use the same threshold.
+        for results in self.ndvi_results_by_source.values():
+            for parcel_id, df in results.items():
+                if df is not None and not df.empty and "valid_fraction_pct" in df.columns:
+                    df["accepted"] = eds.accepted_mask(df, valid_min)
+        if any(d is not None and not d.empty for d in self.ndvi_results.values()):
+            self.temporal_results.clear()
+            self.temporal_quality.clear()
+            self.kc_results.clear()
+            self.water_results.clear()
 
         # Refresh only the currently selected parcel on screen.
         idx = self._selected_index()
@@ -4068,12 +4229,20 @@ class CropWaterRSApp(tk.Tk):
             ["crop", "CROPS"],
         )
 
-        self.id_field_var.set(
-            str(detected_id) if detected_id is not None else "<Auto>"
-        )
-        self.crop_field_var.set(
-            str(detected_crop) if detected_crop is not None else "<Auto>"
-        )
+        remembered_id = self.settings.get("id_field")
+        remembered_crop = self.settings.get("crop_field")
+        if remembered_id in id_values:
+            self.id_field_var.set(remembered_id)
+        else:
+            self.id_field_var.set(
+                str(detected_id) if detected_id is not None else "<Auto>"
+            )
+        if remembered_crop in crop_values:
+            self.crop_field_var.set(remembered_crop)
+        else:
+            self.crop_field_var.set(
+                str(detected_crop) if detected_crop is not None else "<Auto>"
+            )
 
         self._update_crop_labelling_mode()
 
@@ -4270,6 +4439,11 @@ class CropWaterRSApp(tk.Tk):
                 msg += f" | {other_count} crop label(s) mapped to OTHER"
 
             self._set_status(msg)
+            self._save_settings(
+                id_field=self.id_field_var.get(),
+                crop_field=self.crop_field_var.get(),
+                crop_label_mode=self.crop_label_mode_var.get(),
+            )
             logging.info("Vector field mapping applied | %s", msg)
 
             messagebox.showinfo(
@@ -4283,17 +4457,28 @@ class CropWaterRSApp(tk.Tk):
                 str(exc),
             )
 
-    def import_parcels(self):
-        path = filedialog.askopenfilename(
-            title="Select polygon file",
-            filetypes=[
-                ("Geospatial vector", "*.shp *.gpkg *.geojson *.json"),
-                ("Shapefile", "*.shp"),
-                ("GeoPackage", "*.gpkg"),
-                ("GeoJSON", "*.geojson *.json"),
-                ("All files", "*.*"),
-            ],
-        )
+    def reopen_last_parcels(self):
+        last = self.settings.get("last_parcel_file")
+        if not last or not Path(last).exists():
+            messagebox.showinfo("Reopen parcels", "No previous parcel file is available.")
+            return
+        self.import_parcels(path=last)
+
+    def import_parcels(self, path=None):
+        last = self.settings.get("last_parcel_file") or ""
+        if path is None:
+            path = filedialog.askopenfilename(
+                initialdir=str(Path(last).parent) if last and Path(last).parent.exists() else None,
+                initialfile=Path(last).name if last else None,
+                title="Select polygon file",
+                filetypes=[
+                    ("Geospatial vector", "*.shp *.gpkg *.geojson *.json"),
+                    ("Shapefile", "*.shp"),
+                    ("GeoPackage", "*.gpkg"),
+                    ("GeoJSON", "*.geojson *.json"),
+                    ("All files", "*.*"),
+                ],
+            )
         if not path:
             return
 
@@ -4305,7 +4490,7 @@ class CropWaterRSApp(tk.Tk):
                 raise ValueError("The input layer has no CRS.")
             # No fixed parcel-count limit is imposed. Very large layers are
             # processed sequentially, so total runtime depends on parcel count,
-            # date range, and CDSE response time.
+            # date range, and data-source response time.
 
             # Only polygonal features
             geom_types = set(gdf.geometry.geom_type.dropna().unique())
@@ -4383,7 +4568,9 @@ class CropWaterRSApp(tk.Tk):
             self.gdf = gdf.reset_index(drop=True)
             self.current_file = path
             self.file_var.set(path)
-            self.ndvi_results.clear()
+            for results in self.ndvi_results_by_source.values():
+                results.clear()
+            self.provider_smoothed.clear()
             self.temporal_results.clear()
             self.temporal_quality.clear()
             self.quant_results.clear()
@@ -4438,6 +4625,12 @@ class CropWaterRSApp(tk.Tk):
                 status_msg += f" | {other_count} crop label(s) mapped to OTHER"
 
             self._set_status(status_msg)
+            self._save_settings(
+                last_parcel_file=str(path),
+                id_field=self.id_field_var.get(),
+                crop_field=self.crop_field_var.get(),
+                crop_label_mode=self.crop_label_mode_var.get(),
+            )
             logging.info(
                 "Loaded %d parcel(s) from %s | %s | %s | OTHER=%d",
                 len(self.gdf),
@@ -4651,6 +4844,292 @@ class CropWaterRSApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("CDSE configuration", str(exc))
 
+    # =============================================================
+    # EarthDaily Agriculture pipeline and source selection
+    # =============================================================
+    def _browse_earthdaily_env(self):
+        path = filedialog.askopenfilename(
+            title="Select EarthDaily credentials file (.env)",
+            filetypes=[("Environment file", "*.env .env"), ("All files", "*.*")],
+        )
+        if path:
+            self.ed_env_file_var.set(path)
+            self.earthdaily_client = None
+
+    def _get_earthdaily_client(self):
+        """Return a connected EarthDaily client, connecting if needed."""
+        env = self.ed_env_var.get().strip() or "prod"
+        client = self.earthdaily_client
+        if client is not None and client.env == env and client.extractor is not None:
+            return client
+        eds.load_env_file(self.ed_env_file_var.get().strip() or None)
+        client = eds.EarthDailyNdviClient(env=env, work_dir=self.log_dir / "earthdaily")
+        client.connect()
+        self.earthdaily_client = client
+        return client
+
+    def configure_earthdaily(self):
+        self.earthdaily_client = None
+        self._set_status("Connecting to EarthDaily Agriculture...")
+
+        def worker():
+            try:
+                client = self._get_earthdaily_client()
+                self.after(0, lambda: self._earthdaily_connected(client))
+            except Exception as exc:
+                logging.exception("EarthDaily connection failed")
+                msg = str(exc)
+                self.after(0, lambda: self._earthdaily_connection_failed(msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _earthdaily_connected(self, client):
+        self._save_settings(
+            earthdaily_env=client.env,
+            earthdaily_env_file=self.ed_env_file_var.get().strip(),
+        )
+        self._set_status(f"EarthDaily Agriculture connected ({client.env})")
+        messagebox.showinfo(
+            "EarthDaily Agriculture",
+            f"Authenticated on environment '{client.env}'.\n"
+            f"earthdaily-agriculture {eds.package_version()}\n\n"
+            "Select 'EarthDaily Agriculture (MRTS)' as NDVI source to use it. "
+            "Credentials are not written by CropWater-RS.",
+        )
+
+    def _earthdaily_connection_failed(self, msg):
+        self._set_status("EarthDaily connection failed")
+        messagebox.showerror(
+            "EarthDaily Agriculture",
+            f"{msg}\n\nCredentials are read from the selected .env file or from "
+            "environment variables (<ENV>_API_USERNAME, <ENV>_API_PASSWORD, "
+            "<ENV>_API_CLIENT_ID, <ENV>_API_CLIENT_SECRET, or <ENV>_EDS_API_TOKEN).",
+        )
+
+    def _on_source_changed(self, _event=None):
+        key = NDVI_SOURCE_BY_LABEL.get(self.source_label_var.get(), "cdse")
+        if key == self.active_source:
+            return
+        self.active_source = key
+        self.ndvi_results = self.ndvi_results_by_source[key]
+        self.interval_combo.configure(state="readonly" if key == "cdse" else "disabled")
+        if key == "earthdaily":
+            self.temporal_method_var.set(eds.SMOOTHED_METHOD)
+        elif self.temporal_method_var.get() == eds.SMOOTHED_METHOD:
+            self.temporal_method_var.set("Whittaker")
+        self._update_temporal_parameter_visibility()
+
+        # Everything downstream of NDVI belongs to the previous source.
+        self.temporal_results.clear()
+        self.temporal_quality.clear()
+        self.quant_results.clear()
+        self.quant_water_summary.clear()
+        self.kc_results.clear()
+        self.water_results.clear()
+        if hasattr(self, "temporal_diag_var"):
+            self.temporal_diag_var.set("Fit diagnostics: not calculated")
+        if hasattr(self, "water_summary_var"):
+            self.water_summary_var.set("Water results: not calculated")
+
+        idx = self._selected_index()
+        if idx is None and self.gdf is not None and len(self.gdf):
+            idx = 0
+        if idx is not None and self.gdf is not None:
+            parcel_id = self.gdf.loc[idx, "parcel_id"]
+            df = self.ndvi_results.get(parcel_id)
+            if df is not None and not df.empty:
+                self._plot_ndvi(df)
+                self._update_info(parcel_id, df)
+            else:
+                self._show_empty_parcel_plot(parcel_id, str(self.gdf.loc[idx, "crop"]).upper())
+        if hasattr(self, "ax_water"):
+            self._plot_selected_water()
+        self._refresh_spatial_controls()
+
+        n = sum(1 for d in self.ndvi_results.values() if d is not None and not d.empty)
+        self._set_status(
+            f"Active NDVI source: {NDVI_SOURCES[key]['label']} "
+            f"({n} parcel(s) with results; downstream results reset)"
+        )
+
+    def open_source_comparison(self):
+        res_a = self.ndvi_results_by_source["cdse"]
+        res_b = self.ndvi_results_by_source["earthdaily"]
+        has = lambda r: any(d is not None and not d.empty for d in r.values())
+        if not (has(res_a) and has(res_b)):
+            messagebox.showwarning(
+                "Compare NDVI sources",
+                "Run 'Calculate NDVI for all parcels' with both sources first "
+                "(CDSE and EarthDaily Agriculture), using the same dates.",
+            )
+            return
+
+        win = tk.Toplevel(self)
+        win.title("Compare NDVI sources — CDSE vs EarthDaily Agriculture")
+        win.geometry("1280x800")
+
+        head = ttk.Frame(win, padding=(10, 8, 10, 0))
+        head.pack(fill="x")
+        ttk.Label(
+            head,
+            text="CDSE vs EarthDaily Agriculture — paired Sentinel-2 NDVI",
+            font=("Segoe UI Semibold", 11),
+        ).pack(side="left")
+        if self.earthdaily_logo_large is not None:
+            tk.Label(head, image=self.earthdaily_logo_large, borderwidth=0).pack(side="right")
+
+        ctrl = ttk.Frame(win, padding=(10, 6, 10, 6))
+        ctrl.pack(fill="x")
+        # Packed first so the action buttons keep their space on narrow windows.
+        btns = ttk.Frame(ctrl)
+        btns.pack(side="right")
+        ttk.Label(ctrl, text="Date tolerance (days)").pack(side="left")
+        tol_var = tk.IntVar(value=0)
+        ttk.Spinbox(ctrl, from_=0, to=5, width=4, textvariable=tol_var).pack(side="left", padx=(4, 12))
+        acc_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(ctrl, text="Accepted observations only", variable=acc_var).pack(side="left")
+        ttk.Label(ctrl, text="Parcel").pack(side="left", padx=(16, 4))
+        parcel_var = tk.StringVar()
+        parcel_combo = ttk.Combobox(ctrl, textvariable=parcel_var, state="readonly", width=14)
+        parcel_combo.pack(side="left")
+
+        body = ttk.Panedwindow(win, orient="vertical")
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        fig = Figure(figsize=(11, 4.2), dpi=90)
+        ax_ts = fig.add_subplot(1, 2, 1)
+        ax_sc = fig.add_subplot(1, 2, 2)
+        fig_frame = ttk.Frame(body)
+        canvas = FigureCanvasTkAgg(fig, master=fig_frame)
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        body.add(fig_frame, weight=3)
+
+        table_frame = ttk.Frame(body)
+        cols = ["parcel_id", *ndvi_compare.METRIC_KEYS]
+        tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=8)
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=110, anchor="center")
+        sb = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        body.add(table_frame, weight=2)
+
+        state = {"metrics": None, "pairs": None}
+
+        def fmt(v):
+            if isinstance(v, float):
+                return "NA" if np.isnan(v) else f"{v:.4f}"
+            return str(v)
+
+        def plot_parcel(_event=None):
+            pid = parcel_var.get()
+            ax_ts.clear()
+            ax_sc.clear()
+            accepted_only = acc_var.get()
+            for key, marker in (("cdse", "o"), ("earthdaily", "s")):
+                df = self.ndvi_results_by_source[key].get(pid)
+                if df is None or df.empty:
+                    continue
+                obs = df[df["accepted"]] if accepted_only else df
+                ax_ts.scatter(
+                    pd.to_datetime(obs["date_start"], utc=True).dt.tz_convert(None),
+                    obs["ndvi_p50"], marker=marker, s=28, alpha=0.8,
+                    label=NDVI_SOURCES[key]["short"],
+                )
+            sm = self.provider_smoothed.get(pid)
+            if sm is not None and not sm.empty:
+                ax_ts.plot(sm["date"], sm["ndvi_smoothed"], linewidth=1.6,
+                           color="tab:orange", alpha=0.9, label="EarthDaily smoothed")
+            ax_ts.set_ylim(0, 1)
+            ax_ts.set_title(f"{pid} — observed NDVI", fontsize=10)
+            ax_ts.set_ylabel("NDVI")
+            ax_ts.grid(True, alpha=0.25)
+            ax_ts.legend(loc="lower center", fontsize=8)
+            locator = mdates.AutoDateLocator(maxticks=6)
+            ax_ts.xaxis.set_major_locator(locator)
+            ax_ts.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+
+            pairs = state["pairs"]
+            sub = pairs[pairs["parcel_id"] == pid] if pairs is not None else pd.DataFrame()
+            ax_sc.plot([0, 1], [0, 1], linestyle="--", linewidth=1, color="grey")
+            if not sub.empty:
+                ax_sc.scatter(sub["ndvi_a"], sub["ndvi_b"], s=28)
+            m = state["metrics"]
+            row = m[m["parcel_id"] == pid].iloc[0] if m is not None and (m["parcel_id"] == pid).any() else None
+            subtitle = (
+                f"n={int(row['n_pairs'])}  bias={fmt(row['bias'])}  RMSE={fmt(row['rmse'])}  r={fmt(row['pearson_r'])}"
+                if row is not None else ""
+            )
+            ax_sc.set_xlim(0, 1)
+            ax_sc.set_ylim(0, 1)
+            ax_sc.set_xlabel("CDSE NDVI")
+            ax_sc.set_ylabel("EarthDaily NDVI")
+            ax_sc.set_title(f"Paired observations (EarthDaily vs CDSE)\n{subtitle}", fontsize=9)
+            ax_sc.grid(True, alpha=0.25)
+            fig.tight_layout()
+            canvas.draw_idle()
+
+        def compute():
+            try:
+                tol = int(tol_var.get())
+            except (tk.TclError, ValueError):
+                tol = 0
+            metrics, pairs = ndvi_compare.compare_parcels(
+                res_a, res_b, tolerance_days=tol, accepted_only=acc_var.get()
+            )
+            state["metrics"], state["pairs"] = metrics, pairs
+            tree.delete(*tree.get_children())
+            for _, r in metrics.iterrows():
+                tree.insert("", "end", values=[fmt(r[c]) for c in cols])
+            ids = [p for p in metrics["parcel_id"] if p != "ALL"]
+            parcel_combo.configure(values=ids)
+            if ids and parcel_var.get() not in ids:
+                current = self._selected_main_parcel_id() if hasattr(self, "_selected_main_parcel_id") else None
+                parcel_var.set(str(current) if current is not None and str(current) in ids else ids[0])
+            plot_parcel()
+
+        def export():
+            if state["metrics"] is None:
+                return
+            folder = filedialog.askdirectory(parent=win, title="Select output folder for the comparison")
+            if not folder:
+                return
+            outdir = Path(folder)
+            state["metrics"].to_csv(outdir / "ndvi_source_comparison_metrics.csv", index=False)
+            state["pairs"].to_csv(outdir / "ndvi_source_comparison_pairs.csv", index=False)
+            meta = {
+                "source_a": NDVI_SOURCES["cdse"]["description"],
+                "source_b": NDVI_SOURCES["earthdaily"]["description"],
+                "difference": "b - a (EarthDaily - CDSE)",
+                "date_tolerance_days": tol_var.get(),
+                "accepted_only": acc_var.get(),
+                "minimum_valid_or_clear_percent": self.valid_pct_var.get(),
+                "date_start": self.start_var.get(),
+                "date_end": self.end_var.get(),
+                "earthdaily_agriculture_version": eds.package_version(),
+                "generated_at": pd.Timestamp.now().isoformat(),
+            }
+            pd.DataFrame([{"parameter": k, "value": v} for k, v in meta.items()]).to_csv(
+                outdir / "ndvi_source_comparison_metadata.csv", index=False
+            )
+            messagebox.showinfo("Compare NDVI sources", f"Saved comparison to:\n{outdir}", parent=win)
+
+        ttk.Button(btns, text="Recompute", command=compute, style="Secondary.TButton").pack(side="left")
+        ttk.Button(btns, text="Export…", command=export, style="Secondary.TButton").pack(side="left", padx=(6, 0))
+        parcel_combo.bind("<<ComboboxSelected>>", plot_parcel)
+        tree.bind(
+            "<<TreeviewSelect>>",
+            lambda _e: (
+                parcel_var.set(tree.item(tree.selection()[0])["values"][0])
+                if tree.selection() and str(tree.item(tree.selection()[0])["values"][0]) != "ALL"
+                else None,
+                plot_parcel(),
+            ),
+        )
+        compute()
+
     def run_ndvi(self):
         if self.gdf is None or self.gdf.empty:
             messagebox.showwarning("NDVI", "Load a parcel file first.")
@@ -4666,16 +5145,26 @@ class CropWaterRSApp(tk.Tk):
 
             interval = self.interval_var.get()
             valid_min = float(self.valid_pct_var.get())
-            self.config_cdse = self._make_config()
+            source = self.active_source
+            if source == "cdse":
+                self.config_cdse = self._make_config()
+                config = self.config_cdse
+            else:
+                config = self._get_earthdaily_client()
         except Exception as exc:
             messagebox.showerror("Input error", str(exc))
             return
 
         self.run_btn.configure(state="disabled")
-        self.ndvi_results.clear()
+        self.source_combo.configure(state="disabled")
+        results = self.ndvi_results_by_source[source]
+        results.clear()
+        if source == "earthdaily":
+            self.provider_smoothed.clear()
 
         self._set_status(
-            f"Processing Sentinel-2 NDVI for {len(self.gdf)} parcel(s)..."
+            f"Processing Sentinel-2 NDVI for {len(self.gdf)} parcel(s) "
+            f"via {NDVI_SOURCES[source]['short']}..."
         )
         self._set_progress(0, f"Starting 0/{len(self.gdf)} parcels...")
         self._set_plot_period_from_inputs()
@@ -4683,18 +5172,29 @@ class CropWaterRSApp(tk.Tk):
 
         # Copy the required inputs before starting the worker thread.
         gdf_work = self.gdf.copy()
-        config = self.config_cdse
 
         thread = threading.Thread(
             target=self._run_all_ndvi_worker,
-            args=(gdf_work, start_date, end_date, interval, valid_min, config),
+            args=(
+                gdf_work, start_date, end_date, interval, valid_min, config,
+                source, results,
+            ),
             daemon=True,
         )
         thread.start()
 
     def _run_all_ndvi_worker(
-        self, gdf_work, start_date, end_date, interval, valid_min, config
+        self, gdf_work, start_date, end_date, interval, valid_min, config,
+        source="cdse", results=None,
     ):
+        if results is None:
+            results = self.ndvi_results_by_source[source]
+        if source == "earthdaily":
+            self._run_all_ndvi_worker_earthdaily(
+                gdf_work, start_date, end_date, valid_min, config, results
+            )
+            return
+
         total = len(gdf_work)
         errors = []
 
@@ -4793,17 +5293,8 @@ class CropWaterRSApp(tk.Tk):
 
                 df = self._stats_response_to_df(responses[0])
 
-                if not df.empty:
-                    df["parcel_id"] = parcel_id
-                    df["crop"] = crop
-                    df["accepted"] = df["valid_fraction_pct"] >= valid_min
-                else:
-                    # Keep a valid empty dataframe structure for this parcel.
-                    df["parcel_id"] = pd.Series(dtype="object")
-                    df["crop"] = pd.Series(dtype="object")
-                    df["accepted"] = pd.Series(dtype="bool")
-
-                self.ndvi_results[parcel_id] = df
+                df = self._finalize_ndvi_df(df, parcel_id, crop, valid_min, "cdse")
+                results[parcel_id] = df
 
                 pct = (position / total) * 100.0
                 self.after(
@@ -4816,7 +5307,7 @@ class CropWaterRSApp(tk.Tk):
 
             except Exception as exc:
                 errors.append((parcel_id, str(exc)))
-                self.ndvi_results[parcel_id] = pd.DataFrame()
+                results[parcel_id] = pd.DataFrame()
 
                 pct = (position / total) * 100.0
                 self.after(
@@ -4830,8 +5321,60 @@ class CropWaterRSApp(tk.Tk):
 
         self.after(0, lambda: self._all_ndvi_finished(errors))
 
+    @staticmethod
+    def _finalize_ndvi_df(df, parcel_id, crop, valid_min, source):
+        """Attach parcel metadata and QA flags to a source-specific NDVI frame."""
+        if not df.empty:
+            df["parcel_id"] = parcel_id
+            df["crop"] = crop
+            df["accepted"] = eds.accepted_mask(df, valid_min)
+            df["ndvi_source"] = source
+        else:
+            # Keep a valid empty dataframe structure for this parcel.
+            df["parcel_id"] = pd.Series(dtype="object")
+            df["crop"] = pd.Series(dtype="object")
+            df["accepted"] = pd.Series(dtype="bool")
+            df["ndvi_source"] = pd.Series(dtype="object")
+        return df
+
+    def _run_all_ndvi_worker_earthdaily(
+        self, gdf_work, start_date, end_date, valid_min, client, results
+    ):
+        total = len(gdf_work)
+        errors = []
+
+        for position, (_, row) in enumerate(gdf_work.iterrows(), start=1):
+            parcel_id = str(row["parcel_id"])
+            crop = str(row["crop"])
+            base_pct = ((position - 1) / total) * 100.0
+            try:
+                self.after(
+                    0,
+                    lambda p=base_pct, pos=position, pid=parcel_id: self._set_progress(
+                        p, f"Parcel {pos}/{total}: {pid} — requesting EarthDaily MRTS..."
+                    ),
+                )
+                wkt = eds.parcel_geometry_to_wkt(row.geometry, gdf_work.crs)
+                df, smoothed = client.fetch_parcel(parcel_id, wkt, start_date, end_date)
+                results[parcel_id] = self._finalize_ndvi_df(
+                    df, parcel_id, crop, valid_min, "earthdaily"
+                )
+                self.provider_smoothed[parcel_id] = smoothed
+                msg = f"Completed {position}/{total} parcels — {parcel_id}"
+            except Exception as exc:
+                logging.exception("EarthDaily NDVI failed for parcel %s", parcel_id)
+                errors.append((parcel_id, str(exc)))
+                results[parcel_id] = pd.DataFrame()
+                msg = f"Parcel {position}/{total}: {parcel_id} failed; continuing..."
+
+            pct = (position / total) * 100.0
+            self.after(0, lambda p=pct, m=msg: self._set_progress(p, m))
+
+        self.after(0, lambda: self._all_ndvi_finished(errors))
+
     def _all_ndvi_finished(self, errors):
         self.run_btn.configure(state="normal")
+        self.source_combo.configure(state="readonly")
         self.temporal_results.clear()
         self.temporal_quality.clear()
         self.kc_results.clear()
@@ -4944,7 +5487,7 @@ class CropWaterRSApp(tk.Tk):
         self.run_btn.configure(state="normal")
         self._set_progress(0, "Request failed")
         self._set_status("NDVI request failed")
-        messagebox.showerror("CDSE / NDVI error", msg)
+        messagebox.showerror(f"{NDVI_SOURCES[self.active_source]['short']} / NDVI error", msg)
 
     def _refresh_selected_plot(self):
         idx = self._selected_index()
@@ -4986,6 +5529,14 @@ class CropWaterRSApp(tk.Tk):
         except Exception as exc:
             if show_message:
                 messagebox.showerror("Temporal processing", str(exc))
+            return
+
+        if method == eds.SMOOTHED_METHOD and self.active_source != "earthdaily":
+            if show_message:
+                messagebox.showerror(
+                    "Temporal processing",
+                    f"'{eds.SMOOTHED_METHOD}' requires the EarthDaily Agriculture NDVI source.",
+                )
             return
 
         self.temporal_results.clear()
@@ -5049,7 +5600,7 @@ class CropWaterRSApp(tk.Tk):
             np.isfinite(good["ndvi_p50"].to_numpy(dtype=float))
         ].copy()
 
-        # CDSE timestamps are timezone-aware (UTC), while the daily index
+        # Source timestamps may be timezone-aware (UTC), while the daily index
         # created from the date-entry widgets is timezone-naive.  If both are
         # compared directly, no acquisition date matches the daily grid and the
         # reconstructed series collapses to empty/zero values.  Convert both to
@@ -5071,7 +5622,8 @@ class CropWaterRSApp(tk.Tk):
         else:
             longest_gap_days = None
 
-        if len(good) < 2:
+        provider_smoothed = method == eds.SMOOTHED_METHOD
+        if len(good) < 2 and not provider_smoothed:
             raise ValueError("At least two accepted NDVI observations are required.")
 
         start = pd.Timestamp(self.start_var.get()).normalize()
@@ -5082,11 +5634,11 @@ class CropWaterRSApp(tk.Tk):
         valid_dates = good["date_start"].isin(daily_index)
         good = good.loc[valid_dates].copy()
 
-        if good.empty:
+        if good.empty and not provider_smoothed:
             raise ValueError(
                 "No accepted Sentinel-2 observations matched the selected date range."
             )
-        if len(good) < 2:
+        if len(good) < 2 and not provider_smoothed:
             raise ValueError(
                 "At least two accepted NDVI observations within the selected "
                 "date range are required for temporal reconstruction."
@@ -5208,6 +5760,13 @@ class CropWaterRSApp(tk.Tk):
                 sg_values,
                 index=daily_index,
                 dtype=float,
+            )
+
+        elif method == eds.SMOOTHED_METHOD:
+            # EarthDaily server-side Whittaker + denoiser series, used as-is.
+            parcel_id = str(df["parcel_id"].iloc[0]) if "parcel_id" in df.columns else ""
+            reconstructed = eds.smoothed_on_daily_grid(
+                self.provider_smoothed.get(parcel_id), daily_index
             )
 
         elif method == "Kalman":
@@ -5410,7 +5969,7 @@ class CropWaterRSApp(tk.Tk):
                 good["ndvi_p50"],
                 marker="o",
                 s=34,
-                label="Observed P50 NDVI — accepted",
+                label=f"Observed NDVI ({NDVI_SOURCES[self.active_source]['short']}) — accepted",
                 zorder=3,
             )
 
@@ -5420,7 +5979,7 @@ class CropWaterRSApp(tk.Tk):
                 bad["ndvi_p50"],
                 marker="x",
                 s=30,
-                label="Rejected by valid-pixel threshold",
+                label=f"Rejected by {NDVI_SOURCES[self.active_source]['validity']} threshold",
                 zorder=2,
             )
 
@@ -5465,7 +6024,8 @@ class CropWaterRSApp(tk.Tk):
             f" | {temporal['method']}" if temporal else ""
         )
         self.ax.set_title(
-            f"{parcel_id} — {crop} | Sentinel-2 L2A NDVI{method_txt} | "
+            f"{parcel_id} — {crop} | Sentinel-2 NDVI "
+            f"({NDVI_SOURCES[self.active_source]['short']}){method_txt} | "
             f"{self.start_var.get()} to {self.end_var.get()}"
         )
         self.ax.grid(True, alpha=0.25)
@@ -5498,12 +6058,13 @@ class CropWaterRSApp(tk.Tk):
         accepted = df[df["accepted"]]
         rejected = df[~df["accepted"]]
 
+        src = NDVI_SOURCES[self.active_source]
         lines = [
             f"Parcel: {parcel_id}",
-            f"Source: Sentinel-2 L2A / Copernicus Data Space Ecosystem",
-            f"NDVI statistic used for display: P50 (median)",
-            f"SCL mask excluded: 0, 1, 3, 8, 9, 10, 11",
-            f"Minimum valid pixels: {valid_min:.1f} %",
+            f"Source: {src['description']}",
+            f"NDVI statistic used for display: {src['statistic']}",
+            f"Quality mask: {src['mask']}",
+            f"Minimum {src['validity']}: {valid_min:.1f} %",
             f"Returned intervals: {len(df)}",
             f"Accepted intervals: {len(accepted)}",
             f"Rejected intervals: {len(rejected)}",
@@ -5613,11 +6174,16 @@ class CropWaterRSApp(tk.Tk):
             "app_version": APP_VERSION,
             "satellite_product": "Sentinel-2 L2A",
             "spatial_resolution_m": 10,
-            "parcel_statistic": "P50",
-            "scl_excluded_classes": "0,1,3,8,9,10,11",
+            "ndvi_source": self.active_source,
+            "ndvi_source_description": NDVI_SOURCES[self.active_source]["description"],
+            "parcel_statistic": NDVI_SOURCES[self.active_source]["statistic"],
+            "quality_mask": NDVI_SOURCES[self.active_source]["mask"],
+            "earthdaily_environment": self.ed_env_var.get() if self.active_source == "earthdaily" and hasattr(self, "ed_env_var") else "",
+            "earthdaily_agriculture_version": eds.package_version() if self.active_source == "earthdaily" else "",
+            "earthdaily_mrts_parameters": json.dumps(eds.MRTS_PARAMS) if self.active_source == "earthdaily" else "",
             "date_start": self.start_var.get() if hasattr(self, "start_var") else "",
             "date_end": self.end_var.get() if hasattr(self, "end_var") else "",
-            "aggregation_interval": self.interval_var.get() if hasattr(self, "interval_var") else "",
+            "aggregation_interval": (self.interval_var.get() if hasattr(self, "interval_var") else "") if self.active_source == "cdse" else "per acquisition",
             "minimum_valid_fraction_percent": self.valid_pct_var.get() if hasattr(self, "valid_pct_var") else "",
             "temporal_method": self.temporal_method_var.get() if hasattr(self, "temporal_method_var") else "",
             "whittaker_lambda": self.whittaker_lambda_var.get() if hasattr(self, "whittaker_lambda_var") else "",

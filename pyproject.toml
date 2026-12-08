@@ -22,6 +22,14 @@ dependencies = [
   "pyogrio>=0.9"
 ]
 
+[project.optional-dependencies]
+# Installed from the provided wheel (not on PyPI).
+earthdaily = ["earthdaily-agriculture>=2.6"]
+
 [project.urls]
 Homepage = "https://github.com/avalero92/CropWater-RS"
 Repository = "https://github.com/avalero92/CropWater-RS"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
